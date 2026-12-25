@@ -1,0 +1,102 @@
+diff --git a/core/src/main/java/com/github/shadowsocks/Core.kt b/core/src/main/java/com/github/shadowsocks/Core.kt
+index 82334dd..b6e1262 100644
+--- a/core/src/main/java/com/github/shadowsocks/Core.kt
++++ b/core/src/main/java/com/github/shadowsocks/Core.kt
+@@ -91,8 +91,8 @@ object Core {
+         return ProfileManager.expand(ProfileManager.getProfile(DataStore.profileId) ?: return null)
+     }
+ 
+-    fun switchProfile(id: Long): Profile {
+-        val result = ProfileManager.getProfile(id) ?: ProfileManager.createProfile()
++    fun switchProfile(id: Long): Profile? {
++        val result = ProfileManager.getProfile(id) ?: return null
+         DataStore.profileId = result.id
+         return result
+     }
+diff --git a/core/src/main/java/com/github/shadowsocks/acl/Acl.kt b/core/src/main/java/com/github/shadowsocks/acl/Acl.kt
+index 22981db..44c3635 100644
+--- a/core/src/main/java/com/github/shadowsocks/acl/Acl.kt
++++ b/core/src/main/java/com/github/shadowsocks/acl/Acl.kt
+@@ -58,7 +58,8 @@ class Acl {
+             get() {
+                 val acl = Acl()
+                 val file = getFile(CUSTOM_RULES_USER)
+-                if (file.canRead()) acl.fromReader(file.reader(), true)
++                if (file.exists()) acl.fromReader(file.bufferedReader(), true)
++                else acl.fromReader(Core.app.assets.open("acl/gfwlist.acl").bufferedReader(), true)
+                 if (!acl.bypass) {
+                     acl.bypass = true
+                     acl.subnets.clear()
+diff --git a/core/src/main/java/com/github/shadowsocks/database/Profile.kt b/core/src/main/java/com/github/shadowsocks/database/Profile.kt
+index 8c5cb1a..1a00e0d 100644
+--- a/core/src/main/java/com/github/shadowsocks/database/Profile.kt
++++ b/core/src/main/java/com/github/shadowsocks/database/Profile.kt
+@@ -63,7 +63,7 @@ data class Profile(
+         var password: String = "u1rRWTssNv0p",
+         var method: String = "aes-256-cfb",
+ 
+-        var route: String = "all",
++        var route: String = com.github.shadowsocks.acl.Acl.CUSTOM_RULES,
+         var remoteDns: String = "dns.google",
+         var proxyApps: Boolean = false,
+         var bypass: Boolean = false,
+diff --git a/core/src/main/java/com/github/shadowsocks/database/ProfileManager.kt b/core/src/main/java/com/github/shadowsocks/database/ProfileManager.kt
+index 1f9f94d..bb510a6 100644
+--- a/core/src/main/java/com/github/shadowsocks/database/ProfileManager.kt
++++ b/core/src/main/java/com/github/shadowsocks/database/ProfileManager.kt
+@@ -59,6 +59,7 @@ object ProfileManager {
+         profile.id = 0
+         profile.userOrder = PrivateDatabase.profileDao.nextOrder() ?: 0
+         profile.id = PrivateDatabase.profileDao.create(profile)
++        if (DataStore.profileId == 0L || getProfile(DataStore.profileId) == null) DataStore.profileId = profile.id
+         listener?.onAdd(profile)
+         return profile
+     }
+@@ -123,6 +124,19 @@ object ProfileManager {
+         listener?.onCleared()
+     }
+ 
++    @Throws(IOException::class)
++    fun prepareMobileProfiles() {
++        val profiles = getActiveProfiles() ?: return
++        val sample = Profile()
++        val (samples, remaining) = profiles.partition {
++            it.host == sample.host && it.remotePort == sample.remotePort && it.password == sample.password &&
++                it.method == sample.method && it.name.isNullOrEmpty() && it.plugin.isNullOrEmpty() &&
++                it.subscription == Profile.SubscriptionStatus.UserConfigured && it.tx == 0L && it.rx == 0L
++        }
++        if (remaining.none { it.id == DataStore.profileId }) DataStore.profileId = remaining.firstOrNull()?.id ?: 0L
++        for (profile in samples) delProfile(profile.id)
++    }
++
+     @Throws(IOException::class)
+     fun ensureNotEmpty() {
+         val nonEmpty = try {
+diff --git a/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt b/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt
+index aa83049..df98e61 100644
+--- a/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt
++++ b/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt
+@@ -352,12 +352,12 @@ class ProfilesFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener, Sea
+         searchView.setOnQueryTextListener(this)
+         searchView.queryHint = getString(android.R.string.search_go)
+ 
+-        ProfileManager.ensureNotEmpty()
++        ProfileManager.prepareMobileProfiles()
+         profilesList = view.findViewById(R.id.list)
+         ViewCompat.setOnApplyWindowInsetsListener(profilesList, MainListListener)
+         profilesList.layoutManager = layoutManager
+         profilesList.addItemDecoration(DividerItemDecoration(context, layoutManager.orientation))
+-        layoutManager.scrollToPosition(profilesAdapter.profiles.indexOfFirst { it.id == DataStore.profileId })
++        profilesAdapter.profiles.indexOfFirst { it.id == DataStore.profileId }.takeIf { it >= 0 }?.let { layoutManager.scrollToPosition(it) }
+         val animator = DefaultItemAnimator()
+         animator.supportsChangeAnimations = false // prevent fading-in/out when rebinding
+         profilesList.itemAnimator = animator
+@@ -427,7 +427,7 @@ class ProfilesFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener, Sea
+             }
+             R.id.action_manual_settings -> {
+                 startConfig(ProfileManager.createProfile(
+-                        Profile().also { Core.currentProfile?.main?.copyFeatureSettingsTo(it) }))
++                        Profile(host = "", password = "").also { Core.currentProfile?.main?.copyFeatureSettingsTo(it) }))
+                 true
+             }
+             R.id.action_export_clipboard -> {
