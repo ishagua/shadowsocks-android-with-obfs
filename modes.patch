@@ -1,0 +1,240 @@
+diff --git a/core/src/main/java/com/github/shadowsocks/bg/BaseService.kt b/core/src/main/java/com/github/shadowsocks/bg/BaseService.kt
+index f27f259..91b2bf7 100644
+--- a/core/src/main/java/com/github/shadowsocks/bg/BaseService.kt
++++ b/core/src/main/java/com/github/shadowsocks/bg/BaseService.kt
+@@ -332,7 +332,9 @@ object BaseService {
+                 stopRunner(false, getString(R.string.profile_empty))
+                 return Service.START_NOT_STICKY
+             }
+-            val (profile, fallback) = expanded
++            val (stored, fallback) = expanded
++            // One runtime snapshot for VPN routes, the primary proxy and UDP fallback.
++            val profile = stored.copy(route = DataStore.appRoute)
+             try {
+                 data.proxy = ProxyInstance(profile)
+                 data.udpFallback = if (fallback == null) null else ProxyInstance(fallback, profile.route)
+diff --git a/core/src/main/java/com/github/shadowsocks/bg/ProxyInstance.kt b/core/src/main/java/com/github/shadowsocks/bg/ProxyInstance.kt
+index 4882a3f..dca118a 100644
+--- a/core/src/main/java/com/github/shadowsocks/bg/ProxyInstance.kt
++++ b/core/src/main/java/com/github/shadowsocks/bg/ProxyInstance.kt
+@@ -132,7 +132,7 @@ class ProxyInstance(val profile: Profile, private val route: String = profile.ro
+     }
+ 
+     fun scheduleUpdate() {
+-        if (route !in arrayOf(Acl.ALL, Acl.CUSTOM_RULES)) AclSyncer.schedule(route)
++        if (route !in DataStore.routingModes && route != Acl.CUSTOM_RULES) AclSyncer.schedule(route)
+     }
+ 
+     fun shutdown(scope: CoroutineScope) {
+diff --git a/core/src/main/java/com/github/shadowsocks/database/Profile.kt b/core/src/main/java/com/github/shadowsocks/database/Profile.kt
+index 1a00e0d..8ef96b7 100644
+--- a/core/src/main/java/com/github/shadowsocks/database/Profile.kt
++++ b/core/src/main/java/com/github/shadowsocks/database/Profile.kt
+@@ -63,7 +63,7 @@ data class Profile(
+         var password: String = "u1rRWTssNv0p",
+         var method: String = "aes-256-cfb",
+ 
+-        var route: String = com.github.shadowsocks.acl.Acl.CUSTOM_RULES,
++        var route: String = com.github.shadowsocks.acl.Acl.GFWLIST,
+         var remoteDns: String = "dns.google",
+         var proxyApps: Boolean = false,
+         var bypass: Boolean = false,
+diff --git a/core/src/main/java/com/github/shadowsocks/preference/DataStore.kt b/core/src/main/java/com/github/shadowsocks/preference/DataStore.kt
+index 5f3a772..41a9fb2 100644
+--- a/core/src/main/java/com/github/shadowsocks/preference/DataStore.kt
++++ b/core/src/main/java/com/github/shadowsocks/preference/DataStore.kt
+@@ -57,6 +57,15 @@ object DataStore : OnPreferenceDataStoreChangeListener {
+         } else parsePort(publicStore.getString(key), default + userIndex)
+     }
+ 
++    val routingModes = listOf(com.github.shadowsocks.acl.Acl.GFWLIST,
++            com.github.shadowsocks.acl.Acl.BYPASS_LAN_CHN, com.github.shadowsocks.acl.Acl.ALL)
++    var appRoute: String
++        get() = publicStore.getString("appRoute")?.takeIf { it in routingModes } ?: routingModes.first()
++        set(value) {
++            require(value in routingModes)
++            publicStore.putString("appRoute", value)
++        }
++
+     var profileId: Long
+         get() = publicStore.getLong(Key.id) ?: 0
+         set(value) = publicStore.putLong(Key.id, value)
+diff --git a/mobile/src/main/java/com/github/shadowsocks/MainActivity.kt b/mobile/src/main/java/com/github/shadowsocks/MainActivity.kt
+index d4e706e..2ee499e 100644
+--- a/mobile/src/main/java/com/github/shadowsocks/MainActivity.kt
++++ b/mobile/src/main/java/com/github/shadowsocks/MainActivity.kt
+@@ -38,7 +38,7 @@ import androidx.core.net.toUri
+ import androidx.core.view.*
+ import androidx.drawerlayout.widget.DrawerLayout
+ import androidx.preference.PreferenceDataStore
+-import com.github.shadowsocks.acl.CustomRulesFragment
++import androidx.appcompat.app.AlertDialog
+ import com.github.shadowsocks.aidl.IShadowsocksService
+ import com.github.shadowsocks.aidl.ShadowsocksConnection
+ import com.github.shadowsocks.aidl.TrafficStats
+@@ -193,6 +193,31 @@ class MainActivity : AppCompatActivity(), ShadowsocksConnection.Callback, OnPref
+         drawer.closeDrawers()
+     }
+ 
++    fun showRoutingModes() {
++        val modes = DataStore.routingModes
++        val titles = resources.getStringArray(R.array.app_route_titles)
++        val hints = resources.getStringArray(R.array.app_route_descriptions)
++        val labels = Array<CharSequence>(titles.size) { i ->
++            android.text.SpannableString(titles[i] + "\n" + hints[i]).apply {
++                setSpan(android.text.style.RelativeSizeSpan(0.8f), titles[i].length + 1,
++                        length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
++            }
++        }
++        AlertDialog.Builder(this)
++                .setTitle(R.string.app_route_title)
++                .setSingleChoiceItems(labels, modes.indexOf(DataStore.appRoute)) { dialog, index ->
++                    dialog.dismiss()
++                    if (DataStore.appRoute != modes[index]) {
++                        DataStore.appRoute = modes[index]
++                        (supportFragmentManager.findFragmentById(R.id.fragment_holder) as? ProfilesFragment)
++                                ?.refreshMode()
++                        if (state.canStop) Core.reloadService()
++                    }
++                }
++                .setNegativeButton(android.R.string.cancel, null)
++                .show()
++    }
++
+     override fun onNavigationItemSelected(item: MenuItem): Boolean {
+         if (item.isChecked) drawer.closeDrawers() else {
+             when (item.itemId) {
+@@ -209,7 +234,11 @@ class MainActivity : AppCompatActivity(), ShadowsocksConnection.Callback, OnPref
+                     launchUrl(getString(R.string.faq_url))
+                     return true
+                 }
+-                R.id.customRules -> displayFragment(CustomRulesFragment())
++                R.id.customRules -> {
++                    drawer.closeDrawers()
++                    showRoutingModes()
++                    return false
++                }
+                 R.id.subscriptions -> displayFragment(SubscriptionFragment())
+                 else -> return false
+             }
+diff --git a/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt b/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt
+index df98e61..b27bae2 100644
+--- a/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt
++++ b/mobile/src/main/java/com/github/shadowsocks/ProfilesFragment.kt
+@@ -332,6 +332,12 @@ class ProfilesFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener, Sea
+         startActivity(Intent(context, ProfileConfigActivity::class.java).putExtra(Action.EXTRA_PROFILE_ID, profile.id))
+     }
+ 
++    fun refreshMode() {
++        val index = DataStore.routingModes.indexOf(DataStore.appRoute)
++        view?.findViewById<android.widget.TextView>(R.id.modeButton)?.text =
++                getString(R.string.app_route_current, resources.getStringArray(R.array.app_route_titles)[index])
++    }
++
+     override fun onQueryTextChange(query: String): Boolean {
+         profilesAdapter.filter(query)
+         return false
+@@ -346,6 +352,11 @@ class ProfilesFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener, Sea
+         super.onViewCreated(view, savedInstanceState)
+         ViewCompat.setOnApplyWindowInsetsListener(view, ListHolderListener)
+         toolbar.setTitle(R.string.profiles)
++        view.findViewById<View>(R.id.modeButton).apply {
++            visibility = View.VISIBLE
++            setOnClickListener { (requireActivity() as MainActivity).showRoutingModes() }
++        }
++        refreshMode()
+         toolbar.inflateMenu(R.menu.profile_manager_menu)
+         toolbar.setOnMenuItemClickListener(this)
+         val searchView = toolbar.findViewById<SearchView>(R.id.action_search)
+diff --git a/mobile/src/main/res/layout/layout_list.xml b/mobile/src/main/res/layout/layout_list.xml
+index a895bdf..0d84d24 100644
+--- a/mobile/src/main/res/layout/layout_list.xml
++++ b/mobile/src/main/res/layout/layout_list.xml
+@@ -6,6 +6,16 @@
+               android:orientation="vertical"
+               android:fitsSystemWindows="true">
+     <include layout="@layout/toolbar_light_dark"/>
++    <Button android:id="@+id/modeButton"
++            style="?android:attr/borderlessButtonStyle"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:minHeight="48dp"
++            android:textAllCaps="false"
++            android:gravity="start|center_vertical"
++            android:paddingStart="16dp"
++            android:paddingEnd="16dp"
++            android:visibility="gone"/>
+     <androidx.recyclerview.widget.RecyclerView android:id="@+id/list"
+                                             tools:listitem="@layout/layout_profile"
+                                             android:layout_width="match_parent"
+diff --git a/mobile/src/main/res/menu/navigation_main.xml b/mobile/src/main/res/menu/navigation_main.xml
+index 30a49b9..0a4116b 100644
+--- a/mobile/src/main/res/menu/navigation_main.xml
++++ b/mobile/src/main/res/menu/navigation_main.xml
+@@ -9,7 +9,7 @@
+             android:title="@string/subscriptions"
+             android:icon="@drawable/ic_file_cloud_download"/>
+         <item android:id="@+id/customRules"
+-              android:title="@string/custom_rules"
++              android:title="@string/app_route_title"
+               android:icon="@drawable/ic_action_assignment"/>
+         <item android:id="@+id/globalSettings"
+               android:title="@string/settings"
+diff --git a/mobile/src/main/res/values-zh/app_routes.xml b/mobile/src/main/res/values-zh/app_routes.xml
+new file mode 100644
+index 0000000..5d33f5d
+--- /dev/null
++++ b/mobile/src/main/res/values-zh/app_routes.xml
+@@ -0,0 +1,14 @@
++<resources>
++    <string name="app_route_title">代理模式</string>
++    <string name="app_route_current">当前模式：%1$s  ▾</string>
++    <string-array name="app_route_titles">
++        <item>GFWList 模式</item>
++        <item>绕过局域网和中国大陆</item>
++        <item>全局模式</item>
++    </string-array>
++    <string-array name="app_route_descriptions">
++        <item>仅代理命中规则的网站，其余直连（推荐）</item>
++        <item>局域网和中国大陆网络直连，其余走代理</item>
++        <item>所有由 VPN 接管的流量走代理</item>
++    </string-array>
++</resources>
+diff --git a/mobile/src/main/res/values/app_routes.xml b/mobile/src/main/res/values/app_routes.xml
+new file mode 100644
+index 0000000..a723b1e
+--- /dev/null
++++ b/mobile/src/main/res/values/app_routes.xml
+@@ -0,0 +1,14 @@
++<resources>
++    <string name="app_route_title">Proxy mode</string>
++    <string name="app_route_current">Current mode: %1$s  ▾</string>
++    <string-array name="app_route_titles">
++        <item>GFWList</item>
++        <item>Bypass LAN and mainland China</item>
++        <item>Global</item>
++    </string-array>
++    <string-array name="app_route_descriptions">
++        <item>Proxy listed destinations only (recommended).</item>
++        <item>Connect directly to local and mainland Chinese networks.</item>
++        <item>Proxy all traffic handled by the VPN.</item>
++    </string-array>
++</resources>
+diff --git a/mobile/src/main/res/xml/pref_profile.xml b/mobile/src/main/res/xml/pref_profile.xml
+index 5db0dd1..d85d126 100644
+--- a/mobile/src/main/res/xml/pref_profile.xml
++++ b/mobile/src/main/res/xml/pref_profile.xml
+@@ -39,13 +39,6 @@
+     <PreferenceCategory
+             app:title="@string/feature_cat">
+ 
+-        <com.takisoft.preferencex.SimpleMenuPreference
+-                app:key="route"
+-                app:icon="@drawable/ic_maps_directions"
+-                app:entries="@array/route_entry"
+-                app:entryValues="@array/route_value"
+-                app:title="@string/route_list"
+-                app:useSimpleSummaryProvider="true"/>
+         <SwitchPreference
+                 app:key="isIpv6"
+                 app:icon="@drawable/ic_image_looks_6"
