@@ -1,0 +1,425 @@
+diff --git a/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt b/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt
+index 4f92fb4..6160248 100644
+--- a/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt
++++ b/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt
+@@ -27,7 +27,6 @@ import android.app.Service
+ import android.content.Intent
+ import android.content.IntentFilter
+ import android.os.IBinder
+-import android.widget.Toast
+ import androidx.annotation.RequiresApi
+ import androidx.core.app.NotificationCompat
+ import androidx.core.content.ContextCompat
+@@ -41,12 +40,12 @@ import com.github.shadowsocks.preference.DataStore
+ import com.github.shadowsocks.utils.Action
+ import com.github.shadowsocks.utils.asIterable
+ import com.github.shadowsocks.utils.broadcastReceiver
+-import com.github.shadowsocks.utils.readableMessage
+ import com.github.shadowsocks.utils.useCancellable
+ import kotlinx.coroutines.CoroutineExceptionHandler
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.GlobalScope
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.async
+@@ -56,21 +55,21 @@ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ import timber.log.Timber
+ import java.io.File
+-import java.io.InputStream
+ import java.net.HttpURLConnection
+-import java.net.URL
+ 
+ class SubscriptionService : Service(), CoroutineScope {
+     companion object {
+         private const val NOTIFICATION_CHANNEL = "service-subscription"
+         private const val NOTIFICATION_ID = 2
+ 
+-        val idle = MutableLiveData(true)
++        val feedback = MutableLiveData<Feedback?>()
+ 
+         val notificationChannel @RequiresApi(26) get() = NotificationChannel(NOTIFICATION_CHANNEL,
+                 app.getText(R.string.service_subscription), NotificationManager.IMPORTANCE_LOW)
+     }
+ 
++    data class Feedback(val busy: Boolean, val message: String)
++
+     override val coroutineContext = SupervisorJob() + CoroutineExceptionHandler { _, t -> Timber.w(t) }
+     private var worker: Job? = null
+     private val cancelReceiver = broadcastReceiver { _, _ -> worker?.cancel() }
+@@ -80,15 +79,24 @@ class SubscriptionService : Service(), CoroutineScope {
+     override fun onBind(intent: Intent?): IBinder? = null
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+-        if (worker == null) {
+-            idle.value = false
+-            if (!receiverRegistered) {
+-                ContextCompat.registerReceiver(this, cancelReceiver, IntentFilter(Action.ABORT),
++        if (worker != null) return START_NOT_STICKY
++        val urls = Subscription.instance.urls
++        val total = urls.size()
++        if (total == 0) {
++            feedback.value = Feedback(false, getString(R.string.sub_empty))
++            stopSelf()
++            return START_NOT_STICKY
++        }
++        feedback.value = Feedback(true, getString(R.string.sub_progress, 0, total))
++        if (!receiverRegistered) {
++            ContextCompat.registerReceiver(this, cancelReceiver, IntentFilter(Action.ABORT),
+                     ContextCompat.RECEIVER_NOT_EXPORTED)
+-                receiverRegistered = true
+-            }
+-            worker = launch {
+-                val urls = Subscription.instance.urls
++            receiverRegistered = true
++        }
++        worker = launch(Dispatchers.Main, start = CoroutineStart.LAZY) {
++            val files = List(total) { File(cacheDir, "subscription-$startId-$it.json") }
++            var result = getString(R.string.sub_error)
++            try {
+                 val notification = NotificationCompat.Builder(this@SubscriptionService, NOTIFICATION_CHANNEL).apply {
+                     color = ContextCompat.getColor(this@SubscriptionService, R.color.material_primary_500)
+                     priority = NotificationCompat.PRIORITY_LOW
+@@ -108,111 +116,127 @@ class SubscriptionService : Service(), CoroutineScope {
+                 }
+                 Core.notification.notify(NOTIFICATION_ID, notification.build())
+                 counter = 0
+-                val workers = urls.asIterable().map { url -> fetchJsonAsync(url, urls.size(), notification) }
+-                try {
+-                    val localJsons = workers.awaitAll()
+-                    withContext(Dispatchers.Main) {
+-                        Core.notification.notify(NOTIFICATION_ID, notification.apply {
+-                            setContentTitle(getText(R.string.service_subscription_finishing))
+-                            setProgress(0, 0, true)
+-                        }.build())
+-                        createProfilesFromSubscription(localJsons.asSequence().filterNotNull().map { it.inputStream() })
+-                    }
+-                } finally {
+-                    for (worker in workers) {
+-                        worker.cancel()
+-                        try {
+-                            worker.getCompleted()?.apply { if (!delete()) deleteOnExit() }
+-                        } catch (_: Exception) { }
+-                    }
+-                    GlobalScope.launch(Dispatchers.Main) {
+-                        Core.notification.cancel(NOTIFICATION_ID)
+-                        idle.value = true
+-                    }
+-                    check(worker != null)
+-                    worker = null
+-                    stopSelf(startId)
++                val downloads = kotlinx.coroutines.coroutineScope {
++                    urls.asIterable().mapIndexed { i, url ->
++                        async(Dispatchers.IO) {
++                            try {
++                                (url.openConnection() as HttpURLConnection).useCancellable {
++                                    connectTimeout = 15000
++                                    readTimeout = 30000
++                                    files[i].outputStream().use { out -> inputStream.use { it.copyTo(out) } }
++                                }
++                                files[i]
++                            } catch (e: CancellationException) {
++                                throw e
++                            } catch (_: Exception) {
++                                null
++                            } finally {
++                                withContext(Dispatchers.Main) {
++                                    counter++
++                                    feedback.value = Feedback(true, getString(R.string.sub_progress, counter, total))
++                                    Core.notification.notify(NOTIFICATION_ID, notification.apply {
++                                        setContentTitle(getString(R.string.service_subscription_working, counter, total))
++                                        setProgress(total, counter, false)
++                                    }.build())
++                                }
++                            }
++                        }
++                    }.awaitAll().filterNotNull()
+                 }
+-            }
+-        } else stopSelf(startId)
+-        return START_NOT_STICKY
+-    }
+-
+-    private fun fetchJsonAsync(url: URL, max: Int, notification: NotificationCompat.Builder) = async(Dispatchers.IO) {
+-        val tempFile = File.createTempFile("subscription-", ".json", cacheDir)
+-        try {
+-            (url.openConnection() as HttpURLConnection).useCancellable {
+-                tempFile.outputStream().use { out -> inputStream.copyTo(out) }
+-            }
+-            tempFile
+-        } catch (e: Exception) {
+-            Timber.d(e)
+-            launch(Dispatchers.Main) {
+-                Toast.makeText(this@SubscriptionService, e.readableMessage, Toast.LENGTH_LONG).show()
+-            }
+-            if (!tempFile.delete()) tempFile.deleteOnExit()
+-            null
+-        } finally {
+-            withContext(Dispatchers.Main) {
+-                counter += 1
+-                Core.notification.notify(NOTIFICATION_ID, notification.apply {
+-                    setContentTitle(getString(R.string.service_subscription_working, counter, max))
+-                    setProgress(max, counter, false)
+-                }.build())
++                if (downloads.isEmpty()) {
++                    result = getString(R.string.sub_network)
++                } else {
++                    feedback.value = Feedback(true, getString(R.string.sub_saving))
++                    val texts = withContext(Dispatchers.IO) { downloads.map { it.readText() } }
++                    result = createProfilesFromSubscription(texts, total)
++                }
++            } catch (_: CancellationException) {
++                result = getString(R.string.sub_cancelled)
++            } catch (_: Exception) {
++                result = getString(R.string.sub_error)
++            } finally {
++                files.forEach { it.delete() }
++                Core.notification.cancel(NOTIFICATION_ID)
++                worker = null
++                feedback.value = Feedback(false, result)
++                stopSelf()
+             }
+         }
++        worker?.start()
++        return START_NOT_STICKY
+     }
+ 
+-    private fun createProfilesFromSubscription(jsons: Sequence<InputStream>) {
++    private fun createProfilesFromSubscription(jsons: List<String>, total: Int): String {
+         val currentId = DataStore.profileId
+         val profiles = ProfileManager.getAllProfiles()
+         val subscriptions = mutableMapOf<Pair<String?, String>, Profile>()
+         val toUpdate = mutableSetOf<Long>()
++        val duplicates = mutableListOf<Long>()
+         var feature: Profile? = null
+         profiles?.forEach { profile ->  // preprocessing phase
+             if (currentId == profile.id) feature = profile
+             if (profile.subscription == Profile.SubscriptionStatus.UserConfigured) return@forEach
+             if (subscriptions.putIfAbsent(profile.name to profile.formattedAddress, profile) != null) {
+-                ProfileManager.delProfile(profile.id)
+-                if (currentId == profile.id) DataStore.profileId = 0
++                duplicates.add(profile.id)
+             } else if (profile.subscription == Profile.SubscriptionStatus.Active) {
+                 toUpdate.add(profile.id)
+                 profile.subscription = Profile.SubscriptionStatus.Obsolete
+             }
+         }
+ 
+-        var failed = false
+-        for (json in jsons.asIterable()) try {
+-            Profile.parseSubscription(json.bufferedReader().use { it.readText() }, feature) {
+-                subscriptions.compute(it.name to it.formattedAddress) { _, oldProfile ->
+-                    when (oldProfile?.subscription) {
+-                        Profile.SubscriptionStatus.Active -> {
+-                            Timber.w("Duplicate profiles detected. Please use different profile names and/or " +
+-                                    "address:port for better subscription support.")
+-                            oldProfile
++        var successful = 0
++        val seen = mutableSetOf<Pair<String?, String>>()
++        for (json in jsons) {
++            var parsed = false
++            var saving = false
++            try {
++                Profile.parseSubscription(json, feature) {
++                    saving = true
++                    val saved = subscriptions.compute(it.name to it.formattedAddress) { _, oldProfile ->
++                        when (oldProfile?.subscription) {
++                            Profile.SubscriptionStatus.Active -> {
++                                Timber.w("Duplicate profiles detected. Please use different profile names and/or " +
++                                        "address:port for better subscription support.")
++                                oldProfile
++                            }
++                            Profile.SubscriptionStatus.Obsolete -> {
++                                toUpdate.add(oldProfile.id)
++                                oldProfile.password = it.password
++                                oldProfile.method = it.method
++                                oldProfile.plugin = it.plugin
++                                oldProfile.udpFallback = it.udpFallback
++                                oldProfile.subscription = Profile.SubscriptionStatus.Active
++                                oldProfile
++                            }
++                            else -> ProfileManager.createProfile(it.apply {
++                                subscription = Profile.SubscriptionStatus.Active
++                            })
+                         }
+-                        Profile.SubscriptionStatus.Obsolete -> {
+-                            toUpdate.add(oldProfile.id)
+-                            oldProfile.password = it.password
+-                            oldProfile.method = it.method
+-                            oldProfile.plugin = it.plugin
+-                            oldProfile.udpFallback = it.udpFallback
+-                            oldProfile.subscription = Profile.SubscriptionStatus.Active
+-                            oldProfile
+-                        }
+-                        else -> ProfileManager.createProfile(it.apply {
+-                            subscription = Profile.SubscriptionStatus.Active
+-                        })
+-                    }
+-                }!!
++                    }!!
++                    seen.add(it.name to it.formattedAddress)
++                    parsed = true
++                    saving = false
++                    saved
++                }
++                if (parsed) successful++
++            } catch (e: Exception) {
++                if (saving || e is CancellationException) throw e
+             }
+-        } catch (e: Exception) {
+-            failed = true
+-            Toast.makeText(this, "Invalid subscription. Check JSON or SS links.", Toast.LENGTH_LONG).show()
++        }
++        if (successful == 0 && seen.isEmpty()) return getString(R.string.sub_invalid)
++        val failed = successful < total
++        if (!failed) for (id in duplicates) {
++            ProfileManager.delProfile(id)
++            if (currentId == id) DataStore.profileId = seen.firstNotNullOfOrNull { subscriptions[it]?.id } ?: 0L
+         }
+ 
+         profiles?.forEach { profile -> if (profile.id in toUpdate && (!failed || profile.subscription == Profile.SubscriptionStatus.Active)) ProfileManager.updateProfile(profile) }
+         ProfileManager.listener?.reloadProfiles()
++        return when {
++            successful == 0 -> getString(R.string.sub_error)
++            failed -> getString(R.string.sub_partial, successful, total, seen.size)
++            else -> getString(R.string.sub_success, seen.size)
++        }
+     }
+ 
+     override fun onDestroy() {
+diff --git a/core/src/main/res/values-zh/sub_feedback.xml b/core/src/main/res/values-zh/sub_feedback.xml
+new file mode 100644
+index 0000000..3e731d5
+--- /dev/null
++++ b/core/src/main/res/values-zh/sub_feedback.xml
+@@ -0,0 +1,11 @@
++<resources>
++    <string name="sub_empty">请先点击右上角的 ＋ 添加订阅地址</string>
++    <string name="sub_progress">正在更新订阅…（%1$d/%2$d）</string>
++    <string name="sub_saving">正在保存节点…</string>
++    <string name="sub_success">订阅更新成功，已获取 %1$d 个节点</string>
++    <string name="sub_partial">部分更新成功（%1$d/%2$d），已获取 %3$d 个节点。请检查其余订阅地址。</string>
++    <string name="sub_network">下载失败，请检查网络和订阅地址后重试。</string>
++    <string name="sub_invalid">未找到可用的 SS 节点，请检查订阅内容或有效期。</string>
++    <string name="sub_cancelled">已取消订阅更新</string>
++    <string name="sub_error">更新未完成，请重试。</string>
++</resources>
+diff --git a/core/src/main/res/values/sub_feedback.xml b/core/src/main/res/values/sub_feedback.xml
+new file mode 100644
+index 0000000..5b21804
+--- /dev/null
++++ b/core/src/main/res/values/sub_feedback.xml
+@@ -0,0 +1,11 @@
++<resources>
++    <string name="sub_empty">Tap + to add a subscription first.</string>
++    <string name="sub_progress">Updating subscriptions… (%1$d/%2$d)</string>
++    <string name="sub_saving">Saving servers…</string>
++    <string name="sub_success">Update successful · %1$d servers received</string>
++    <string name="sub_partial">Updated %1$d/%2$d subscriptions · %3$d servers received. Check the remaining URLs.</string>
++    <string name="sub_network">Download failed. Check your connection and subscription URLs.</string>
++    <string name="sub_invalid">No valid SS servers. Check the subscription format or expiry.</string>
++    <string name="sub_cancelled">Update cancelled</string>
++    <string name="sub_error">Update incomplete. Please try again.</string>
++</resources>
+diff --git a/mobile/src/main/java/com/github/shadowsocks/subscription/SubscriptionFragment.kt b/mobile/src/main/java/com/github/shadowsocks/subscription/SubscriptionFragment.kt
+index bc24e84..27e9416 100644
+--- a/mobile/src/main/java/com/github/shadowsocks/subscription/SubscriptionFragment.kt
++++ b/mobile/src/main/java/com/github/shadowsocks/subscription/SubscriptionFragment.kt
+@@ -134,6 +134,7 @@ class SubscriptionFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener
+         }
+ 
+         override fun onClick(v: View?) {
++            if (SubscriptionService.feedback.value?.busy == true) return
+             SubDialogFragment().apply {
+                 arg(SubItem(item.toString()))
+                 key()
+@@ -154,7 +155,10 @@ class SubscriptionFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener
+ 
+         override fun getItemCount(): Int = subscription.urls.size()
+ 
++        fun persist() { Subscription.instance = subscription }
++
+         private fun apply() {
++            if (SubscriptionService.feedback.value?.busy != true) SubscriptionService.feedback.value = null
+             if (!savePending) {
+                 savePending = true
+                 list.post {
+@@ -219,8 +223,16 @@ class SubscriptionFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener
+         toolbar.setTitle(R.string.subscriptions)
+         toolbar.inflateMenu(R.menu.subscription_menu)
+         toolbar.setOnMenuItemClickListener(this)
+-        SubscriptionService.idle.observe(viewLifecycleOwner) {
+-            toolbar.menu.findItem(R.id.action_update_subscription).isEnabled = it
++        val status = view.findViewById<TextView>(R.id.subscriptionStatus)
++        val progress = view.findViewById<View>(R.id.subscriptionProgress)
++        status.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
++        SubscriptionService.feedback.observe(viewLifecycleOwner) { state ->
++            val busy = state?.busy == true
++            toolbar.menu.findItem(R.id.action_update_subscription).isEnabled = !busy
++            toolbar.menu.findItem(R.id.action_manual_settings).isEnabled = !busy
++            progress.visibility = if (busy) View.VISIBLE else View.GONE
++            status.text = state?.message
++            status.visibility = if (state == null) View.GONE else View.VISIBLE
+         }
+         val activity = activity as MainActivity
+         list = view.findViewById(R.id.list)
+@@ -231,6 +243,8 @@ class SubscriptionFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener
+         FastScrollerBuilder(list).useMd2Style().build()
+         undoManager = UndoSnackbarManager(activity, adapter::undo)
+         ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(0, ItemTouchHelper.START) {
++            override fun isItemViewSwipeEnabled() = SubscriptionService.feedback.value?.busy != true
++
+             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) =
+                     adapter.remove(viewHolder.bindingAdapterPosition)
+ 
+@@ -249,7 +263,20 @@ class SubscriptionFragment : ToolbarFragment(), Toolbar.OnMenuItemClickListener
+         }
+         R.id.action_update_subscription -> {
+             val context = requireContext()
+-            context.startService(Intent(context, SubscriptionService::class.java))
++            if (SubscriptionService.feedback.value?.busy != true) {
++                val feedback = SubscriptionService.feedback
++                if (adapter.itemCount == 0) {
++                    feedback.value = SubscriptionService.Feedback(false, getString(R.string.sub_empty))
++                } else {
++                    feedback.value = SubscriptionService.Feedback(true, getString(R.string.sub_progress, 0, adapter.itemCount))
++                    try {
++                        adapter.persist()
++                        checkNotNull(context.startService(Intent(context, SubscriptionService::class.java)))
++                    } catch (_: Exception) {
++                        feedback.value = SubscriptionService.Feedback(false, getString(R.string.sub_error))
++                    }
++                }
++            }
+             true
+         }
+         else -> false
+diff --git a/mobile/src/main/res/layout/layout_subscriptions.xml b/mobile/src/main/res/layout/layout_subscriptions.xml
+index 507e1a5..6d19256 100644
+--- a/mobile/src/main/res/layout/layout_subscriptions.xml
++++ b/mobile/src/main/res/layout/layout_subscriptions.xml
+@@ -8,6 +8,21 @@
+ 
+     <include layout="@layout/toolbar_light_dark" />
+ 
++    <ProgressBar
++        android:id="@+id/subscriptionProgress"
++        style="?android:attr/progressBarStyleHorizontal"
++        android:layout_width="match_parent"
++        android:layout_height="4dp"
++        android:indeterminate="true"
++        android:visibility="gone"/>
++    <TextView
++        android:id="@+id/subscriptionStatus"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:padding="16dp"
++        android:textAppearance="?android:attr/textAppearanceMedium"
++        android:visibility="gone"/>
++
+     <FrameLayout
+         android:layout_width="match_parent"
+         android:layout_height="0dp"
