@@ -14,12 +14,15 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
-          distribution: jetbrains
+          distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
       - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
       - run: rustup target add aarch64-linux-android
-      - run: bash build.sh
+      - name: Build with the runner's JDK 21
+        run: |
+          sed -i '/^main=\$work/a rm -f "$main/gradle/gradle-daemon-jvm.properties"' build.sh
+          bash build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: arm64-debug
