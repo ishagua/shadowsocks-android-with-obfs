@@ -2,7 +2,7 @@ name: Build embedded obfs
 on:
   workflow_dispatch:
   push:
-    paths: [build.sh, embedded.patch, .github/workflows/build.yml]
+    paths: [build.sh, embedded.patch, modes.patch, .github/workflows/build.yml]
 permissions:
   contents: read
 jobs:
