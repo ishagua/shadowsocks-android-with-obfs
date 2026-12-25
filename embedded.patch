@@ -1,0 +1,45 @@
+diff --git a/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt b/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt
+index 37300e5..25961c8 100644
+--- a/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt
++++ b/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt
+@@ -25,12 +25,21 @@ import android.content.pm.PackageManager
+ import android.widget.Toast
+ import com.github.shadowsocks.Core.app
+ 
++internal object BuiltinObfs : Plugin() {
++    override val id = "obfs-local"
++    override val label = "simple-obfs (built-in)"
++    override val defaultConfig = "obfs=http"
++    override val packageName get() = app.packageName
++}
++
+ class PluginList : ArrayList<Plugin>() {
+     init {
+         add(NoPlugin)
++        add(BuiltinObfs)
+         addAll(app.packageManager.queryIntentContentProviders(
+                 Intent(PluginContract.ACTION_NATIVE_PLUGIN), PackageManager.GET_META_DATA)
+-                .filter { it.providerInfo.exported }.map { NativePlugin(it) })
++                .filter { it.providerInfo.exported }.map { NativePlugin(it) }
++                .filterNot { it.id == BuiltinObfs.id || BuiltinObfs.id in it.idAliases })
+     }
+ 
+     val lookup = mutableMapOf<String, Plugin>().apply {
+diff --git a/core/src/main/java/com/github/shadowsocks/plugin/PluginManager.kt b/core/src/main/java/com/github/shadowsocks/plugin/PluginManager.kt
+index 5bfa55c..c864538 100644
+--- a/core/src/main/java/com/github/shadowsocks/plugin/PluginManager.kt
++++ b/core/src/main/java/com/github/shadowsocks/plugin/PluginManager.kt
+@@ -128,6 +128,13 @@ object PluginManager {
+     @Throws(Throwable::class)
+     fun init(configuration: PluginConfiguration): InitResult? {
+         if (configuration.selected.isEmpty()) return null
++        if (configuration.selected == BuiltinObfs.id) {
++            val exe = File(app.applicationInfo.nativeLibraryDir, "libobfs-local.so")
++            if (!exe.isFile || !exe.canExecute()) throw FileNotFoundException(exe.path)
++            val opts = configuration.getOptions { BuiltinObfs.defaultConfig }
++            if (opts["obfs"].isNullOrBlank()) opts["obfs"] = "http"
++            return InitResult(exe.absolutePath, opts)
++        }
+         var throwable: Throwable? = null
+ 
+         try {
