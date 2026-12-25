@@ -15,8 +15,13 @@ main=$work/shadowsocks-android
 jni=$work/simple-obfs-android/src/main/jni
 git -C "$main" apply "$PWD/embedded.patch"
 git -C "$main" apply "$PWD/route.patch"
+git -C "$main" apply "$PWD/modes.patch"
 curl --fail --silent --show-error --location --retry 3 https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt -o "$work/gfwlist.txt"
 python3 generate.py "$work/gfwlist.txt" "$main/core/src/main/assets/acl/gfwlist.acl"
+for file in china.txt china6.txt; do
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/$file" -o "$work/$file"
+done
+python3 china_acl.py "$main/core/src/main/assets/acl" "$work"
 sed -i 's/include $(BUILD_SHARED_EXECUTABLE)/include $(BUILD_EXECUTABLE)/' "$jni/Android.mk"
 "$ANDROID_HOME/ndk/27.2.12479018/ndk-build" -C "$jni/.." -j2 APP_ABI=arm64-v8a APP_PLATFORM=android-23 APP_CFLAGS="-fcommon -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types" APP_SUPPORT_FLEXIBLE_PAGE_SIZES=true
 dest=$main/mobile/src/main/jniLibs/arm64-v8a
