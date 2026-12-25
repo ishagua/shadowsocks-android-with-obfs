@@ -21,10 +21,13 @@ mkdir -p "$dest"
 install -m755 "$jni/../libs/arm64-v8a/obfs-local" "$dest/libobfs-local.so"
 (cd "$main" && bash gradlew :mobile:assembleDebug -PTARGET_ABI=arm64 -PCARGO_PROFILE=release --max-workers=2)
 apk=$(find "$main/mobile/build/outputs/apk/debug" -name '*universal*.apk' -print -quit)
-for name in obfs-local sslocal; do
+test -n "$apk" || { echo "No universal APK found"; exit 1; }
+for name in obfs-local sslocal tun2socks; do
     unzip -p "$apk" "lib/arm64-v8a/lib$name.so" > "$work/$name"
     readelf -h "$work/$name" | grep AArch64
     readelf -l "$work/$name" | grep '/system/bin/linker64'
 done
 "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
 cp "$apk" Shadowsocks-Obfs-arm64-debug.apk
+
+sha256sum Shadowsocks-Obfs-arm64-debug.apk
