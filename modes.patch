@@ -150,12 +150,15 @@ diff --git a/mobile/src/main/res/layout/layout_list.xml b/mobile/src/main/res/la
 index a895bdf..0d84d24 100644
 --- a/mobile/src/main/res/layout/layout_list.xml
 +++ b/mobile/src/main/res/layout/layout_list.xml
-@@ -6,6 +6,16 @@
+@@ -6,6 +6,19 @@
                android:orientation="vertical"
                android:fitsSystemWindows="true">
      <include layout="@layout/toolbar_light_dark"/>
 +    <Button android:id="@+id/modeButton"
 +            style="?android:attr/borderlessButtonStyle"
++            android:textColor="?android:attr/textColorPrimary"
++            android:background="?attr/selectableItemBackground"
++            android:textSize="16sp"
 +            android:layout_width="match_parent"
 +            android:layout_height="wrap_content"
 +            android:minHeight="48dp"
