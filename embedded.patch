@@ -1,3 +1,94 @@
+diff --git a/core/src/main/java/com/github/shadowsocks/database/Profile.kt b/core/src/main/java/com/github/shadowsocks/database/Profile.kt
+index 01a2540..8c5cb1a 100644
+--- a/core/src/main/java/com/github/shadowsocks/database/Profile.kt
++++ b/core/src/main/java/com/github/shadowsocks/database/Profile.kt
+@@ -35,6 +35,7 @@ import androidx.room.TypeConverter
+ import androidx.room.Update
+ import com.github.shadowsocks.plugin.PluginConfiguration
+ import com.github.shadowsocks.plugin.PluginOptions
++import com.github.shadowsocks.plugin.canonicalPlugin
+ import com.github.shadowsocks.preference.DataStore
+ import com.github.shadowsocks.utils.Key
+ import com.github.shadowsocks.utils.parsePort
+@@ -121,7 +122,7 @@ data class Profile(
+                         profile.password = match.groupValues[2]
+                         profile.host = match.groupValues[3]
+                         profile.remotePort = match.groupValues[4].toInt()
+-                        profile.plugin = uri.getQueryParameter(Key.plugin)
++                        profile.plugin = uri.getQueryParameter(Key.plugin)?.let(::canonicalPlugin)
+                         profile.name = uri.fragment
+                         profile
+                     } else {
+@@ -144,7 +145,7 @@ data class Profile(
+                                 profile.host = profile.host.substring(1, profile.host.length - 1)
+                             }
+                             profile.remotePort = javaURI.port
+-                            profile.plugin = uri.getQueryParameter(Key.plugin)
++                            profile.plugin = uri.getQueryParameter(Key.plugin)?.let(::canonicalPlugin)
+                             profile.name = uri.fragment ?: ""
+                             profile
+                         } catch (e: URISyntaxException) {
+@@ -181,7 +182,7 @@ data class Profile(
+                     it.method = method
+                 }.apply {
+                     feature?.copyFeatureSettingsTo(this)
+-                    val id = json.optString("plugin")
++                    val id = canonicalPlugin(json.optString("plugin"))
+                     if (!id.isNullOrEmpty()) {
+                         plugin = PluginOptions(id, json.optString("plugin_opts")).toString(false)
+                     }
+@@ -228,6 +229,28 @@ data class Profile(
+             }
+         }
+ 
++        fun parseSubscription(raw: String, feature: Profile?, create: (Profile) -> Profile) {
++            val input = raw.trim().removePrefix("\uFEFF").trim()
++            if (input.startsWith("{") || input.startsWith("[")) return parseJson(input, feature, create)
++            val text = if (input.contains("://")) input else {
++                val encoded = input.filterNot { it.isWhitespace() }.replace('-', '+').replace('_', '/')
++                require(encoded.matches(Regex("[a-zA-Z0-9+/]+=*"))) { "Invalid subscription encoding" }
++                String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8).trim().removePrefix("\uFEFF")
++            }
++            if (text.startsWith("{") || text.startsWith("[")) return parseJson(text, feature, create)
++            val nodes = text.lineSequence().map { it.trim() }.filter { it.startsWith("ss://", true) }.map { line ->
++                val url = if ('#' in line) line.substringBefore('#') + "#" +
++                        android.net.Uri.encode(android.net.Uri.decode(line.substringAfter('#'))) else line
++                val node = findAllUrls(url, feature).singleOrNull()
++                require(node != null && node.host.isNotBlank() && node.remotePort in 1..65535) {
++                    "Invalid Shadowsocks link"
++                }
++                node
++            }.toList()
++            require(nodes.isNotEmpty()) { "No Shadowsocks links found" }
++            for (node in nodes) create(node)
++        }
++
+         fun parseJson(json: String, feature: Profile? = null, create: (Profile) -> Profile) {
+             JsonParser(feature).run {
+                 JSONTokener(json).apply { while (more()) process(nextValue()) }
+diff --git a/core/src/main/java/com/github/shadowsocks/plugin/PluginConfiguration.kt b/core/src/main/java/com/github/shadowsocks/plugin/PluginConfiguration.kt
+index dad3bdf..e88796a 100644
+--- a/core/src/main/java/com/github/shadowsocks/plugin/PluginConfiguration.kt
++++ b/core/src/main/java/com/github/shadowsocks/plugin/PluginConfiguration.kt
+@@ -24,6 +24,9 @@ import com.github.shadowsocks.utils.Commandline
+ import timber.log.Timber
+ import java.util.*
+ 
++internal fun canonicalPlugin(value: String): String =
++        if (value.substringBefore(';') == "obfs") "obfs-local" + value.drop(4) else value
++
+ class PluginConfiguration(val pluginsOptions: Map<String, PluginOptions>, val selected: String) {
+     private constructor(plugins: List<PluginOptions>) : this(
+             plugins.filter { it.id.isNotEmpty() }.associateBy { it.id },
+@@ -46,7 +49,7 @@ class PluginConfiguration(val pluginsOptions: Map<String, PluginOptions>, val se
+                 Timber.w(exc)
+             }
+             opt
+-        } else PluginOptions(line)
++        } else PluginOptions(canonicalPlugin(line))
+     })
+ 
+     fun getOptions(
 diff --git a/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt b/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt
 index 37300e5..25961c8 100644
 --- a/core/src/main/java/com/github/shadowsocks/plugin/PluginList.kt
@@ -43,3 +134,33 @@ index 5bfa55c..c864538 100644
          var throwable: Throwable? = null
  
          try {
+diff --git a/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt b/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt
+index 9eebd4d..4f92fb4 100644
+--- a/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt
++++ b/core/src/main/java/com/github/shadowsocks/subscription/SubscriptionService.kt
+@@ -181,8 +181,9 @@ class SubscriptionService : Service(), CoroutineScope {
+             }
+         }
+ 
++        var failed = false
+         for (json in jsons.asIterable()) try {
+-            Profile.parseJson(json.bufferedReader().readText(), feature) {
++            Profile.parseSubscription(json.bufferedReader().use { it.readText() }, feature) {
+                 subscriptions.compute(it.name to it.formattedAddress) { _, oldProfile ->
+                     when (oldProfile?.subscription) {
+                         Profile.SubscriptionStatus.Active -> {
+@@ -206,11 +207,11 @@ class SubscriptionService : Service(), CoroutineScope {
+                 }!!
+             }
+         } catch (e: Exception) {
+-            Timber.d(e)
+-            Toast.makeText(this, e.readableMessage, Toast.LENGTH_LONG).show()
++            failed = true
++            Toast.makeText(this, "Invalid subscription. Check JSON or SS links.", Toast.LENGTH_LONG).show()
+         }
+ 
+-        profiles?.forEach { profile -> if (toUpdate.contains(profile.id)) ProfileManager.updateProfile(profile) }
++        profiles?.forEach { profile -> if (profile.id in toUpdate && (!failed || profile.subscription == Profile.SubscriptionStatus.Active)) ProfileManager.updateProfile(profile) }
+         ProfileManager.listener?.reloadProfiles()
+     }
+ 
