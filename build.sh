@@ -16,6 +16,7 @@ jni=$work/simple-obfs-android/src/main/jni
 git -C "$main" apply "$PWD/embedded.patch"
 git -C "$main" apply "$PWD/route.patch"
 git -C "$main" apply "$PWD/modes.patch"
+git -C "$main" apply "$PWD/feedback.patch"
 curl --fail --silent --show-error --location --retry 3 https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt -o "$work/gfwlist.txt"
 python3 generate.py "$work/gfwlist.txt" "$main/core/src/main/assets/acl/gfwlist.acl"
 for file in china.txt china6.txt; do
